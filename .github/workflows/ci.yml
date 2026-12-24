@@ -1,0 +1,113 @@
+name: Marin Chat CI
+
+on:
+  push:
+    branches: [main, master, ci/**]
+    paths:
+      - 'marin-chat.php'
+      - 'inc/**'
+      - 'assets/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'marin-chat.php'
+      - 'inc/**'
+      - 'assets/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'package.json'
+      - 'package-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, mysqli, sodium
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Verify plugin source exists
+        run: test -f marin-chat.php
+      - name: PHP syntax
+        run: find . -path './lib/vendor' -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Install Node dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install --ignore-scripts; fi
+      - name: JavaScript tests
+        run: npm test
+      - name: JavaScript syntax
+        run: |
+          find assets -maxdepth 1 -name '*.js' -print0 | xargs -0 -n1 node --check
+
+  wordpress-smoke:
+    runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: wordpress
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, mysqli, sodium
+          coverage: none
+      - name: Verify plugin source exists
+        run: test -f marin-chat.php
+      - name: Install WP-CLI
+        run: |
+          curl -fsSLo /tmp/wp-cli.phar https://github.com/wp-cli/wp-cli/releases/download/v2.11.0/wp-cli-2.11.0.phar
+          chmod +x /tmp/wp-cli.phar
+          sudo mv /tmp/wp-cli.phar /usr/local/bin/wp
+      - name: Install WordPress
+        run: |
+          mkdir -p /tmp/wordpress
+          wp core download --path=/tmp/wordpress
+          wp config create --path=/tmp/wordpress --dbname=wordpress --dbuser=root --dbpass=root --dbhost=127.0.0.1
+          wp core install --path=/tmp/wordpress --url=http://localhost --title='Marin Chat CI' --admin_user=ci --admin_password='ci-only-password' --admin_email=ci@example.invalid --skip-email
+      - name: Install and activate plugin
+        run: |
+          mkdir -p /tmp/wordpress/wp-content/plugins/marin-chat
+          rsync -a --exclude='.git' --exclude='.github' ./ /tmp/wordpress/wp-content/plugins/marin-chat/
+          wp plugin activate marin-chat --path=/tmp/wordpress
+      - name: WordPress plugin smoke test
+        run: wp eval-file tests/wp-smoke.php --path=/tmp/wordpress
+
+  package:
+    needs: [static-and-unit, wordpress-smoke]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build installable ZIP
+        run: |
+          mkdir -p dist/marin-chat
+          rsync -a --exclude='.git' --exclude='.github' --exclude='tests' --exclude='tools' --exclude='node_modules' --exclude='package*.json' ./ dist/marin-chat/
+          cd dist && zip -qr marin-chat.zip marin-chat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marin-chat-wordpress-zip
+          path: dist/marin-chat.zip
+          if-no-files-found: error
